@@ -97,6 +97,25 @@ prefix on its own, so those changes were previously invisible).
 
 Log: `/var/log/thread-route-keeper.log` (only real events; healthy runs stay silent).
 
+### Outage snapshot (run BEFORE restarting anything)
+
+`Scripts/thread-outage-snapshot.sh [label]` freezes the evidence while an outage is
+still ongoing (read-only): unavailable nodes + mDNS announced/missing + ping of each
+one's mesh address, **live** Thread partition/leader of all routers (the server's
+cached `0/53/9` goes stale — never trust it), border routers in mDNS, route/neighbour
+table, keeper log, last hour of availability events. Output in
+`~/Library/Logs/MatterServer/snapshots/<timestamp>/` (`summary.txt`). Background:
+since Dec 2026 restarting the Aqara G5 Pro border router heals these waves while a
+server restart does not — the cause is unknown, hence the snapshot.
+
+`Scripts/thread-path-test.sh <prefix> <addr>...` (root; the snapshot prints the exact
+command) pins the mesh prefix to each border router reachable on the LAN interface in
+turn and pings the unreachable devices through each, then restores the route table.
+Devices answering through some router but not on the baseline (default route → UniFi
+gateway → one border router) = the path is at fault; answering through none = the
+devices are detached from the mesh. Note the Aqara G5 Pro sits in another VLAN, so it
+is never a direct gateway candidate on the LAN interface.
+
 ## Working agreements (carried over from prior sessions)
 
 - **Commit & push automatically once a change is safe for this public repo**
