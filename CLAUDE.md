@@ -103,7 +103,9 @@ Log: `/var/log/thread-route-keeper.log` (only real events; healthy runs stay sil
 still ongoing (read-only): unavailable nodes + mDNS announced/missing + ping of each
 one's mesh address, **live** Thread partition/leader of all routers (the server's
 cached `0/53/9` goes stale — never trust it), border routers in mDNS, route/neighbour
-table, keeper log, last hour of availability events. Output in
+table, keeper log, last hour of availability events. Devices whose address is still in an
+old mesh prefix (missed a prefix change) are flagged, and recent prefix changes listed —
+their pings are meaningless and they are left out of the path-test command. Output in
 `~/Library/Logs/MatterServer/snapshots/<timestamp>/` (`summary.txt`). Background:
 since Dec 2026 restarting the Aqara G5 Pro border router heals these waves while a
 server restart does not — the cause is unknown, hence the snapshot.

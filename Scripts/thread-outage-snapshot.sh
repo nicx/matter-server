@@ -11,7 +11,9 @@
 #   * the border routers advertised right now (_meshcop._udp) + route table for the
 #     mesh prefix + link-local neighbours on the LAN interface and whether they answer
 #   * the route keeper's log/census and the last hour of server availability events
-#   * ping results for every unavailable device's mesh address
+#   * ping results for every unavailable device's mesh address, flagged when that
+#     address is still in an OLD mesh prefix (the device missed a prefix change)
+#   * the last mesh prefix changes from the route keeper log
 #
 # Read-only: sends nothing but read_attribute/get_nodes to the local server, pings
 # and mDNS queries. Output: ~/Library/Logs/MatterServer/snapshots/<timestamp>/
@@ -95,9 +97,11 @@ tail -c 40000000 "$LOG" | sed -E 's/\x1b\[[0-9;]*m//g' \
   | grep -aE 'ClientNode .* is (on|off)line|availability changed|Probe .*failed|prefix|BR instance' | cut -c1-240 \
   > "$OUT/21-server-events-last-hour.txt"
 
+grep -a 'mesh prefix changed' /var/log/thread-route-keeper.log 2>/dev/null | tail -n 5 > "$OUT/22-prefix-changes.txt"
+
 # --- 4. evaluation -----------------------------------------------------------------
 python3 -I - "$OUT" "$HA_REGISTRY" "$IFACE" "$(cd "$(dirname "$0")" && pwd)" <<'EOF' | tee "$OUT/summary.txt"
-import json, os, re, subprocess, sys, collections, concurrent.futures as cf
+import ipaddress, json, os, re, subprocess, sys, collections, concurrent.futures as cf
 out, reg_path, iface, script_dir = sys.argv[1:5]
 try: data = json.load(open(out + '/nodes.json'))
 except Exception: print('matter-server not reachable - no node data'); data = {'nodes': [], 'live': {}}
@@ -141,27 +145,60 @@ def resolve(nid):
     g = dnssd(['-G', 'v6', h.group(1)], 3)
     return nid, h.group(1), sorted(set(re.findall(r'(?i)\b(fd[0-9a-f:]{10,})', g)))
 
+def prefix64(addr):
+    # "fd76:311e:1024:1" - spelled like netstat/route do it
+    n = ipaddress.ip_address(addr)
+    return ':'.join('%x' % ((int(n) >> (112 - 16 * i)) & 0xffff) for i in range(4))
+
+# The mesh gets a new prefix now and then, and a device that misses the change keeps
+# announcing its old address: pinging that one fails no matter what. So first learn
+# the CURRENT prefix from devices that are reachable (mains routers preferred).
+refs = sorted((i for i, n in nodes.items() if n['available'] and '0/53/1' in n['attributes']),
+              key=lambda i: (nodes[i]['attributes']['0/53/1'] not in (5, 6), i))[:6]
 res = {}
 if un and fabric:
     with cf.ThreadPoolExecutor(8) as p:
-        for nid, host, addrs in p.map(resolve, un[:16]): res[nid] = (host, addrs)
+        for nid, host, addrs in p.map(resolve, refs + un[:16]): res[nid] = (host, addrs)
+votes = collections.Counter(x for i in refs for x in {prefix64(a) for a in res.get(i, (None, []))[1]})
+current = votes.most_common(1)[0][0] if votes else None
+
+# address to ping per unavailable device: the one in the current prefix, if it has one
+target, stale = {}, set()
+for i in un:
+    addrs = res.get(i, (None, []))[1]
+    good = [a for a in addrs if prefix64(a) == current]
+    if good: target[i] = good[0]
+    elif addrs:
+        target[i] = addrs[0]
+        if current: stale.add(i)
 pings = {}
 with cf.ThreadPoolExecutor(8) as p:
-    futs = {(nid, a): p.submit(ping, a) for nid, (h, ad) in res.items() for a in ad[:1]}
-    for k, f in futs.items(): pings[k] = f.result()
+    futs = {i: p.submit(ping, a) for i, a in target.items()}
+    for i, f in futs.items(): pings[i] = f.result()
+if un:
+    print('aktuelles Mesh-Praefix (von erreichbaren Geraeten): %s' % (current + '::/64' if current else 'unbekannt'))
 for i in un:
     inst = '%s-%016X' % (fabric, i) if fabric else ''
     ann = 'mDNS angekuendigt' if inst and inst in announced else 'mDNS FEHLT (abgehaengt?)'
     role = nodes[i]['attributes'].get('0/53/1')
-    host, addrs = res.get(i, (None, []))
-    pg = ', '.join('ping %s: %d/3' % (a.lower(), pings.get((i, a), 0)) for a in addrs[:1]) or 'keine Adresse aufloesbar'
+    pg = 'ping %s: %d/3' % (target[i].lower(), pings.get(i, 0)) if i in target else 'keine Adresse aufloesbar'
+    if i in stale: pg += '  <- VERALTETES Praefix (Ping aussagelos)'
     print('  %4d %-40s role=%s  %s  %s' % (i, names.get(i, '?'), role, ann, pg))
+if stale:
+    print('  >>> %d von %d haben den Praefixwechsel nicht mitbekommen' % (len(stale), len(un)))
 
-targets = [ad[0] for nid in un for (h, ad) in [res.get(nid, (None, []))] if ad][:6]
-if targets:
-    pfx = ':'.join(h.lstrip('0') or '0' for h in targets[0].lower().split(':')[:4])
+changes = [l.split(' \u2014 ')[0].rstrip() for l in open(out + '/22-prefix-changes.txt', errors='ignore')]
+if changes:
+    print('\n--- Letzte Praefixwechsel (Route-Keeper)')
+    for l in changes: print('  ', l)
+
+# only current-prefix addresses are worth a path test
+targets = [target[i] for i in un if i in target and i not in stale][:6]
+if targets and current:
     print('\n--- Pfad-Test (als root, waehrend der Ausfall noch laeuft): prueft, ob die Geraete ueber einen anderen Border Router erreichbar sind')
-    print('  sudo %s/thread-path-test.sh %s %s' % (script_dir, pfx, ' '.join(a.lower() for a in targets)))
+    print('  sudo %s/thread-path-test.sh %s %s' % (script_dir, current, ' '.join(a.lower() for a in targets)))
+elif stale:
+    print('\n--- Pfad-Test entfaellt: keine der Adressen liegt im aktuellen Praefix')
 
 print('\n--- Thread-Partition LIVE (nur erreichbare Router/REEDs; Cache ist unzuverlaessig)')
 c = collections.Counter((v.get('0/53/9'), v.get('0/53/13')) for v in data['live'].values())
