@@ -118,6 +118,15 @@ gateway → one border router) = the path is at fault; answering through none = 
 devices are detached from the mesh. Note the Aqara G5 Pro sits in another VLAN, so it
 is never a direct gateway candidate on the LAN interface.
 
+### Who publishes the mesh prefix
+
+`Scripts/thread-netdata-logger.py <serial port>` records the serial log of a listen-only
+ESP32-C6 (never becomes a router) to `~/Library/Logs/MatterServer/thread-netdata.log`:
+partition, leader and which border router publishes each on-mesh prefix/route, one entry
+per change. Firmware is local, not in this repo (`~/Library/ESPHome/config/esp-thread-monitor.yaml`
++ `thread_netdata.h`; the Thread dataset lives in ESPHome's `secrets.yaml`). Compare prefix
+changes there with outage start times.
+
 ## Working agreements (carried over from prior sessions)
 
 - **Commit & push automatically once a change is safe for this public repo**
