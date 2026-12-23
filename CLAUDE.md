@@ -79,6 +79,9 @@ unreachable *from this Mac* while Apple Home — whose hubs sit in the mesh —
 keeps working. Happened repeatedly in Aug 2026. The daemon rediscovers the mesh
 prefix from mDNS every minute (never hardcoded: it has changed six times) and
 reinstalls the route via whichever border router answers.
+It probes several devices (up to 12 advertised instances) and only treats the
+route as broken if none of them answers — with a single probe, one dead device
+made it re-route every few minutes (Dec 2026).
 
 ```bash
 sudo mkdir -p /usr/local/sbin   # macOS does not ship this directory

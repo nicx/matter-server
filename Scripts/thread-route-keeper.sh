@@ -35,9 +35,10 @@ BR_PRESENT_MAX_AGE=90
 # Forget routers not seen for this long, so a renamed one (the Aqara camera
 # changed its mDNS name after an update) does not read as "missing" forever.
 BR_FORGET_AFTER=604800
-# How many advertised Matter services to resolve. Only enough to out-vote the
-# handful of Matter-over-WiFi devices, whose addresses sit on the LAN prefix.
-SAMPLE_INSTANCES=4
+# How many advertised Matter services to resolve (in parallel). Their mesh
+# addresses are also the probes: the route counts as working if ANY of them
+# answers, so a single dead device no longer looks like a broken route.
+SAMPLE_INSTANCES=12
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -54,22 +55,36 @@ dns_sd_capture() {
     wait "$pid" 2>/dev/null
 }
 
-# Every /64 prefix currently advertised on-link (from a PIO) or otherwise
-# directly attached. Those need no gateway, and one of them is the border
+# Every /64 prefix directly attached on any interface (Matter-over-WiFi devices
+# may sit in another VLAN of this Mac, which must not win the vote either). Those need no gateway, and one of them is the border
 # routers' own on-link prefix — excluding them leaves the mesh prefix.
 onlink_prefixes() {
     # The scoped form ("fe80::%en9/64") has to be handled too, or link-local
     # never gets recognised as on-link and can win the vote below.
     netstat -rn -f inet6 2>/dev/null \
-        | awk -v ifc="$IFACE" '$2 ~ /^link#/ && $NF == ifc {
+        | awk '$2 ~ /^link#/ {
             p = $1
             sub(/%[^\/]*/, "", p)
             if (sub(/::\/64$/, "", p)) print tolower(p)
         }'
 }
 
-# The mesh prefix and one address inside it we can ping, discovered from what
-# the devices themselves advertise over mDNS. Prints "<prefix> <address>".
+# Append the non-link-local addresses of one advertised instance to its own file.
+resolve_instance() {
+    local inst="$1" n="$2" host
+    dns_sd_capture "$RESOLVE_SECONDS" "$TMP/srv.$n" dns-sd -L "$inst" _matter._tcp local.
+    host=$(grep -aoE '[0-9A-Fa-f]{12,16}\.local' "$TMP/srv.$n" | head -1)
+    [ -z "$host" ] && return 0
+    dns_sd_capture "$RESOLVE_SECONDS" "$TMP/aaaa.$n" dns-sd -G v6 "$host"
+    # Devices also publish their link-local address. It is never the mesh
+    # prefix and, being reachable from nowhere via a gateway, would send the
+    # repair loop chasing fe80::/64 forever.
+    grep -a ' Add ' "$TMP/aaaa.$n" | awk '{print $6}' | sed 's/%.*//' \
+        | grep -viE '^fe[89ab]' > "$TMP/addrs.$n"
+}
+
+# The mesh prefix and addresses inside it we can ping, discovered from what the
+# devices themselves advertise over mDNS. Prints "<prefix> <address>...".
 discover_mesh() {
     dns_sd_capture "$BROWSE_SECONDS" "$TMP/browse" dns-sd -B _matter._tcp local.
     local instances
@@ -79,19 +94,13 @@ discover_mesh() {
     local onlink
     onlink=$(onlink_prefixes)
 
-    : > "$TMP/addrs"
-    local inst host
+    local inst n=0
     for inst in $instances; do
-        dns_sd_capture "$RESOLVE_SECONDS" "$TMP/srv" dns-sd -L "$inst" _matter._tcp local.
-        host=$(grep -aoE '[0-9A-Fa-f]{12,16}\.local' "$TMP/srv" | head -1)
-        [ -z "$host" ] && continue
-        dns_sd_capture "$RESOLVE_SECONDS" "$TMP/aaaa" dns-sd -G v6 "$host"
-        # Devices also publish their link-local address. It is never the mesh
-        # prefix and, being reachable from nowhere via a gateway, would send
-        # the repair loop chasing fe80::/64 forever.
-        grep -a ' Add ' "$TMP/aaaa" | awk '{print $6}' | sed 's/%.*//' \
-            | grep -viE '^fe[89ab]' >> "$TMP/addrs"
+        n=$((n + 1))
+        resolve_instance "$inst" "$n" &
     done
+    wait
+    cat "$TMP"/addrs.* > "$TMP/addrs" 2>/dev/null
     [ -s "$TMP/addrs" ] || return 1
 
     # Group the discovered addresses by /64 and drop anything already on-link
@@ -101,7 +110,7 @@ discover_mesh() {
     # Hextets are stripped of leading zeros so the result is spelled the way
     # netstat and route do it (fd26:5a55:2bf9:1, not …:0001); otherwise the
     # on-link comparison below and the route lookup later silently never match.
-    local prefix addr p skip
+    local prefix addrs addr p o skip
     while read -r addr; do
         [ -z "$addr" ] && continue
         p=$(echo "$addr" | tr 'A-F' 'a-f' | awk -F: '{
@@ -124,12 +133,21 @@ discover_mesh() {
     [ -s "$TMP/candidates" ] || return 1
 
     prefix=$(cut -d'|' -f1 "$TMP/candidates" | sort | uniq -c | sort -rn | head -1 | awk '{print $2}')
-    addr=$(grep "^$prefix|" "$TMP/candidates" | head -1 | cut -d'|' -f2)
-    echo "$prefix $addr"
+    addrs=$(grep "^$prefix|" "$TMP/candidates" | cut -d'|' -f2 | sort -u | tr '\n' ' ')
+    echo "$prefix $addrs"
 }
 
+# True if at least one of the given addresses answers. Pinged in parallel.
 reachable() {
-    ping6 -c 2 "$1" > /dev/null 2>&1
+    local addr pid pids="" ok=1
+    for addr in "$@"; do
+        ping6 -c 2 "$addr" > /dev/null 2>&1 &
+        pids="$pids $!"
+    done
+    for pid in $pids; do
+        wait "$pid" && ok=0
+    done
+    return $ok
 }
 
 # --- Border router census -----------------------------------------------
@@ -204,10 +222,10 @@ border_router_report() {
 }
 
 main() {
-    local discovered prefix probe
+    local discovered prefix probes
     discovered=$(discover_mesh) || { log "no Matter services advertised — nothing to do"; exit 0; }
     prefix=$(echo "$discovered" | awk '{print $1}')
-    probe=$(echo "$discovered" | awk '{print $2}')
+    probes=$(echo "$discovered" | cut -d' ' -f2-)
 
     # Take the census before anything else, and log a prefix change even when
     # the route still works: the change is the event worth studying, and it does
@@ -230,11 +248,11 @@ main() {
 
     # The common case: the route the border routers announced is there and
     # works. Say nothing, so the log only ever holds real events.
-    if reachable "$probe"; then
+    if reachable $probes; then
         exit 0
     fi
 
-    log "mesh $prefix::/64 unreachable (probe $probe) — looking for a working gateway"
+    log "mesh $prefix::/64 unreachable (no answer from $(echo $probes | wc -w | tr -d ' ') probes: $(echo $probes)) — looking for a working gateway"
 
     # Every router that has recently sent us an RA is a candidate. Try the one
     # already installed first, if any: when it works again after a blip, that
@@ -251,7 +269,7 @@ main() {
     for gw in $candidates; do
         route delete -inet6 "$prefix::/64" > /dev/null 2>&1
         route add -inet6 "$prefix::/64" "$gw" > /dev/null 2>&1 || continue
-        if reachable "$probe"; then
+        if reachable $probes; then
             log "route installed: $prefix::/64 via $gw — mesh reachable again"
             exit 0
         fi
