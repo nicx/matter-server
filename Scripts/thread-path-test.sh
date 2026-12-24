@@ -33,7 +33,10 @@ OUT="/tmp/thread-path-test-$(date +%Y%m%d-%H%M%S).txt"
 exec > >(tee "$OUT") 2>&1
 echo "== thread-path-test $(date '+%F %T')  prefix $PREFIX::/64  via $IFACE"
 
-orig_gw=$(netstat -rn -f inet6 | awk -v p="$PREFIX::/64" -v ifc="$IFACE" '$1 == p && $NF == ifc {print $2}' | head -1)
+# netstat folds trailing zero groups into "::" (fd2f:9328:6d3:0 -> fd2f:9328:6d3::/64);
+# without that the existing route is not found and gets deleted instead of restored
+NETSTAT_NET="$(echo "$PREFIX" | tr 'A-F' 'a-f' | sed -E 's/(:0+)+$//')::/64"
+orig_gw=$(netstat -rn -f inet6 | awk -v p="$NETSTAT_NET" -v ifc="$IFACE" '$1 == p && $NF == ifc {print $2}' | head -1)
 default_gw=$(netstat -rn -f inet6 | awk -v ifc="$IFACE" '$1 == "default" && $NF == ifc {print $2}' | head -1)
 echo "existing route for the prefix: ${orig_gw:-none} | default gateway: ${default_gw:-none}"
 
